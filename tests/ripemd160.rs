@@ -465,3 +465,16 @@ fn std_io_write_integration() {
     hasher.flush().unwrap();
     assert_eq!(hasher.finalize(), STREAMING_CONST);
 }
+
+#[cfg(all(feature = "std", feature = "amplify_io"))]
+#[test]
+fn std_and_amplify_io_write_coexist() {
+    use amplify_io::traits::Write as AmpWrite;
+    use std::io::Write as StdWrite;
+
+    let mut hasher = Ripemd160::new();
+    StdWrite::write_all(&mut hasher, b"abcdbcdecdefdefgefghfghighij").unwrap();
+    AmpWrite::write_all(&mut hasher, b"hijkijkljklmklmnlmnomnopnopq").unwrap();
+    AmpWrite::flush(&mut hasher).unwrap();
+    assert_eq!(hasher.finalize(), STREAMING_CONST);
+}

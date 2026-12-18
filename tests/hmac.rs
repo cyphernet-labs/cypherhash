@@ -677,3 +677,17 @@ fn std_io_write_support() {
     assert_eq!(wg160.finalize(), hmac::<Ripemd160>(key, &payload));
     assert_eq!(wg384.finalize(), hmac::<WideHash384>(key, &payload));
 }
+
+#[cfg(all(feature = "std", feature = "amplify_io"))]
+#[test]
+fn std_and_amplify_io_write_coexist() {
+    use amplify_io::traits::Write as AmpWrite;
+    use std::io::Write as StdWrite;
+
+    let key = b"std-and-amplify-io-hmac-key";
+    let mut mac = Hmac::<Sha256>::new(key);
+    StdWrite::write_all(&mut mac, b"part1-").unwrap();
+    AmpWrite::write_all(&mut mac, b"part2").unwrap();
+    AmpWrite::flush(&mut mac).unwrap();
+    assert_eq!(mac.finalize(), hmac::<Sha256>(key, b"part1-part2"));
+}
