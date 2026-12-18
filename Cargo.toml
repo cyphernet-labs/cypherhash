@@ -14,5 +14,7 @@ std = []
 [dependencies]
 
 [dev-dependencies]
+hmac = { version = "0.13", default-features = false }
 ripemd = { version = "0.2", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 sha256 = { version = "1.6", default-features = false }
