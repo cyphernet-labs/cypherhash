@@ -256,6 +256,26 @@ impl std::io::Write for Ripemd160 {
     }
 }
 
+#[cfg(feature = "amplify_io")]
+impl amplify_io::traits::Write for Ripemd160 {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> amplify_io::IoResult<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> amplify_io::IoResult<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> amplify_io::IoResult<()> {
+        self.update(buf);
+        Ok(())
+    }
+}
+
 impl crate::Digest for Ripemd160 {
     const NAME: &'static str = "RIPEMD-160";
 

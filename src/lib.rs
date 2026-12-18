@@ -7,11 +7,19 @@
 //!
 //! # Security & Audit Properties
 //! - `#![forbid(unsafe_code)]` across the entire crate.
-//! - `#![no_std]` by default with zero external dependencies.
+//! - `#![no_std]` and `no-alloc` by default with zero external dependencies.
 //! - Constant-time, data-independent control flow and memory access patterns
 //!   with respect to message contents (branches depend only on public input length),
 //!   plus constant-time MAC tag verification ([`hmac::ct_eq`]).
 //! - Direct correspondence to published specifications with nothing-up-my-sleeve constants.
+//!
+//! # Feature Flags
+//! - `default` (`[]`): `no_std`, `no-alloc`, zero external dependencies.
+//! - `std`: enables `std::io::Write` implementations on [`Sha256`], [`Ripemd160`], and [`Hmac<H>`]
+//!   (and `amplify_io/std` when `amplify_io` is also enabled).
+//! - `amplify_io`: enables `no_std`/`no-alloc`-compatible `amplify_io::traits::Write`
+//!   implementations on [`Sha256`], [`Ripemd160`], and [`Hmac<H>`].
+//! - `all`: enables both `std` and `amplify_io`.
 //!
 //! # Examples
 //! ```

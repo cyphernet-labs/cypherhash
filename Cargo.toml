@@ -9,12 +9,26 @@ categories = ["no-std", "no-std::no-alloc", "cryptography", "embedded"]
 
 [features]
 default = []
-std = []
+std = ["amplify_io?/std"]
+amplify_io = ["dep:amplify_io"]
+all = ["std", "amplify_io"]
 
 [dependencies]
+amplify_io = { version = "0.2", optional = true, default-features = false }
 
 [dev-dependencies]
 hmac = { version = "0.13", default-features = false }
 ripemd = { version = "0.2", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 sha256 = { version = "1.6", default-features = false }
+
+[lib]
+bench = false
+
+[[bench]]
+name = "hashes"
+harness = false
+
+[[bench]]
+name = "hmacs"
+harness = false

@@ -236,6 +236,26 @@ impl<H: Digest> std::io::Write for Hmac<H> {
     }
 }
 
+#[cfg(feature = "amplify_io")]
+impl<H: Digest> amplify_io::traits::Write for Hmac<H> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> amplify_io::IoResult<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> amplify_io::IoResult<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> amplify_io::IoResult<()> {
+        self.update(buf);
+        Ok(())
+    }
+}
+
 /// Computes `HMAC-H(key, data)` in one shot for any [`Digest`] `H`
 /// (e.g. `hmac::<Sha256>(key, data)` or `hmac::<Ripemd160>(key, data)`).
 #[inline]

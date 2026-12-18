@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "amplify_io"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773b93ee0209dd7352cceb5bedeeb7d9915be76138a04f8a69b23ba8fae6d6"
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -99,6 +105,7 @@ dependencies = [
 name = "cypherhash"
 version = "0.1.0"
 dependencies = [
+ "amplify_io",
  "hmac",
  "ripemd",
  "sha2 0.11.3",
