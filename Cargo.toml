@@ -1,0 +1,12 @@
+[package]
+name = "cypherhash"
+version = "0.1.0"
+edition = "2024"
+description = "High-performance, human-auditable pure-Rust cryptographic hash functions"
+license = "Apache-2.0"
+
+[features]
+default = []
+std = []
+
+[dependencies]
