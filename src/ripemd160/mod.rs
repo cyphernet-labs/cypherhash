@@ -86,6 +86,7 @@ impl Ripemd160 {
     ///
     /// Full 64-byte blocks are compressed directly from `data` without copying through the
     /// internal buffer.
+    #[inline]
     pub const fn update(&mut self, mut data: &[u8]) {
         let buffered = (self.bytes_hashed as usize) & 63;
         let new_total = match self.bytes_hashed.checked_add(data.len() as u64) {
@@ -134,6 +135,12 @@ impl Ripemd160 {
         let digest = self.finalize_inner();
         self.reset();
         digest
+    }
+
+    /// Computes the RIPEMD-160 digest of `data` in one shot (`const`-compatible).
+    #[inline]
+    pub const fn digest(data: &[u8]) -> [u8; DIGEST_SIZE] {
+        ripemd160(data)
     }
 
     #[inline]
@@ -246,5 +253,66 @@ impl std::io::Write for Ripemd160 {
     #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+impl crate::Digest for Ripemd160 {
+    const NAME: &'static str = "RIPEMD-160";
+
+    type Output = [u8; DIGEST_SIZE];
+    type Block = [u8; BLOCK_SIZE];
+    type State = [u32; 5];
+
+    const BLOCK_SIZE: usize = BLOCK_SIZE;
+    const DIGEST_SIZE: usize = DIGEST_SIZE;
+
+    #[inline]
+    fn new() -> Self {
+        Self::new()
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        Self::update(self, data);
+    }
+
+    #[inline]
+    fn chain_update(self, data: &[u8]) -> Self {
+        Self::chain_update(self, data)
+    }
+
+    #[inline]
+    fn finalize(self) -> Self::Output {
+        Self::finalize(self)
+    }
+
+    #[inline]
+    fn finalize_reset(&mut self) -> Self::Output {
+        Self::finalize_reset(self)
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        Self::reset(self);
+    }
+
+    #[inline]
+    fn bytes_hashed(&self) -> u64 {
+        Self::bytes_hashed(self)
+    }
+
+    #[inline]
+    fn midstate(&self) -> Self::State {
+        Self::midstate(self)
+    }
+
+    #[inline]
+    fn from_midstate(state: Self::State, bytes_compressed: u64) -> Self {
+        Self::from_midstate(state, bytes_compressed)
+    }
+
+    #[inline]
+    fn digest(data: &[u8]) -> Self::Output {
+        ripemd160(data)
     }
 }
