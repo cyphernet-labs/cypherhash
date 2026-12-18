@@ -1,0 +1,250 @@
+//! Streaming and one-shot RIPEMD-160 hash implementation (ISO/IEC 10118-3 / AB-9601).
+
+pub mod compress;
+
+pub use compress::{IV, KL, KR, RL, RR, SL, SR, compress_block, compress_blocks};
+
+/// RIPEMD-160 input block size in bytes (512 bits).
+pub const BLOCK_SIZE: usize = 64;
+
+/// RIPEMD-160 output digest size in bytes (160 bits).
+pub const DIGEST_SIZE: usize = 20;
+
+/// Maximum input length in bytes permitted by RIPEMD-160 (`2^64 - 1` bits = `2^61 - 1` bytes).
+pub const MAX_INPUT_LEN: u64 = (1u64 << 61) - 1;
+
+/// Streaming RIPEMD-160 hasher state.
+///
+/// Footprint is 92 bytes (`5 * 4` state + `64` block buffer + `8` byte counter) with zero
+/// heap allocations. The active buffer fill level is always `(bytes_hashed & 63)` (`0..64`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ripemd160 {
+    state: [u32; 5],
+    buffer: [u8; BLOCK_SIZE],
+    bytes_hashed: u64,
+}
+
+impl Default for Ripemd160 {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ripemd160 {
+    /// Creates a new `Ripemd160` hasher initialized with the standard `IV`.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            state: IV,
+            buffer: [0u8; BLOCK_SIZE],
+            bytes_hashed: 0,
+        }
+    }
+
+    /// Constructs a `Ripemd160` instance from an existing 5-word midstate and the number of
+    /// bytes already compressed (`bytes_compressed` must be a multiple of 64 and `<= MAX_INPUT_LEN`).
+    #[inline]
+    pub const fn from_midstate(state: [u32; 5], bytes_compressed: u64) -> Self {
+        assert!(
+            bytes_compressed & 63 == 0,
+            "RIPEMD-160 midstate byte count must be a multiple of 64"
+        );
+        assert!(
+            bytes_compressed <= MAX_INPUT_LEN,
+            "RIPEMD-160 byte count exceeds 2^64-1 bit limit"
+        );
+        Self {
+            state,
+            buffer: [0u8; BLOCK_SIZE],
+            bytes_hashed: bytes_compressed,
+        }
+    }
+
+    /// Returns the current 5-word chaining state (when `bytes_hashed() % 64 == 0`, this is the
+    /// exact midstate of all absorbed blocks).
+    #[inline]
+    pub const fn midstate(&self) -> [u32; 5] {
+        self.state
+    }
+
+    /// Returns the total number of message bytes absorbed so far.
+    #[inline]
+    pub const fn bytes_hashed(&self) -> u64 {
+        self.bytes_hashed
+    }
+
+    /// Resets the hasher back to its initial `IV` state.
+    #[inline]
+    pub const fn reset(&mut self) {
+        self.state = IV;
+        self.buffer = [0u8; BLOCK_SIZE];
+        self.bytes_hashed = 0;
+    }
+
+    /// Absorbs `data` into the hash state (`const`-compatible).
+    ///
+    /// Full 64-byte blocks are compressed directly from `data` without copying through the
+    /// internal buffer.
+    pub const fn update(&mut self, mut data: &[u8]) {
+        let buffered = (self.bytes_hashed as usize) & 63;
+        let new_total = match self.bytes_hashed.checked_add(data.len() as u64) {
+            Some(total) if total <= MAX_INPUT_LEN => total,
+            _ => panic!("RIPEMD-160 input exceeds maximum length of 2^64 - 1 bits"),
+        };
+        self.bytes_hashed = new_total;
+
+        if buffered != 0 {
+            let needed = BLOCK_SIZE - buffered;
+            if data.len() < needed {
+                copy_into_block(&mut self.buffer, buffered, data);
+                return;
+            }
+            let (head, tail) = data.split_at(needed);
+            copy_into_block(&mut self.buffer, buffered, head);
+            compress_block(&mut self.state, &self.buffer);
+            data = tail;
+        }
+
+        let (blocks, remainder) = data.as_chunks::<BLOCK_SIZE>();
+        if !blocks.is_empty() {
+            compress_blocks(&mut self.state, blocks);
+        }
+        if !remainder.is_empty() {
+            copy_into_block(&mut self.buffer, 0, remainder);
+        }
+    }
+
+    /// Absorbs `data` and returns `self` for method chaining.
+    #[inline]
+    pub const fn chain_update(mut self, data: &[u8]) -> Self {
+        self.update(data);
+        self
+    }
+
+    /// Completes RIPEMD-160 padding and returns the 20-byte little-endian digest.
+    #[inline]
+    pub const fn finalize(mut self) -> [u8; DIGEST_SIZE] {
+        self.finalize_inner()
+    }
+
+    /// Completes padding, returns the 20-byte digest, and resets `self` to its initial state.
+    #[inline]
+    pub const fn finalize_reset(&mut self) -> [u8; DIGEST_SIZE] {
+        let digest = self.finalize_inner();
+        self.reset();
+        digest
+    }
+
+    #[inline]
+    const fn finalize_inner(&mut self) -> [u8; DIGEST_SIZE] {
+        let buffered = (self.bytes_hashed as usize) & 63;
+        let bit_len = self.bytes_hashed << 3;
+
+        self.buffer[buffered] = 0x80;
+
+        let mut i = buffered + 1;
+        if buffered < 56 {
+            while i < 56 {
+                self.buffer[i] = 0;
+                i += 1;
+            }
+        } else {
+            while i < BLOCK_SIZE {
+                self.buffer[i] = 0;
+                i += 1;
+            }
+            compress_block(&mut self.state, &self.buffer);
+            let mut j = 0;
+            while j < 56 {
+                self.buffer[j] = 0;
+                j += 1;
+            }
+        }
+
+        write_bit_len_le(&mut self.buffer, bit_len);
+        compress_block(&mut self.state, &self.buffer);
+
+        encode_digest(&self.state)
+    }
+}
+
+/// Computes the RIPEMD-160 digest of `data` in one shot (`const`-evaluatable at compile time).
+///
+/// Full 64-byte blocks are compressed directly from `data` without intermediate buffer copies,
+/// using only a single 64-byte stack block for final Merkle-Damgård padding.
+pub const fn ripemd160(data: &[u8]) -> [u8; DIGEST_SIZE] {
+    assert!(
+        (data.len() as u64) <= MAX_INPUT_LEN,
+        "RIPEMD-160 input exceeds maximum length of 2^64 - 1 bits"
+    );
+
+    let mut state = IV;
+    let (blocks, remainder) = data.as_chunks::<BLOCK_SIZE>();
+    if !blocks.is_empty() {
+        compress_blocks(&mut state, blocks);
+    }
+
+    let bit_len = (data.len() as u64) << 3;
+    let rem_len = remainder.len();
+    let mut pad = [0u8; BLOCK_SIZE];
+    copy_into_block(&mut pad, 0, remainder);
+    pad[rem_len] = 0x80;
+
+    if rem_len >= 56 {
+        compress_block(&mut state, &pad);
+        pad = [0u8; BLOCK_SIZE];
+    }
+
+    write_bit_len_le(&mut pad, bit_len);
+    compress_block(&mut state, &pad);
+
+    encode_digest(&state)
+}
+
+#[inline(always)]
+const fn copy_into_block(dst: &mut [u8; BLOCK_SIZE], offset: usize, src: &[u8]) {
+    let (_, rest) = dst.split_at_mut(offset);
+    let (target, _) = rest.split_at_mut(src.len());
+    target.copy_from_slice(src);
+}
+
+#[inline(always)]
+const fn write_bit_len_le(block: &mut [u8; BLOCK_SIZE], bit_len: u64) {
+    let le = bit_len.to_le_bytes();
+    block[56] = le[0];
+    block[57] = le[1];
+    block[58] = le[2];
+    block[59] = le[3];
+    block[60] = le[4];
+    block[61] = le[5];
+    block[62] = le[6];
+    block[63] = le[7];
+}
+
+#[inline(always)]
+const fn encode_digest(state: &[u32; 5]) -> [u8; DIGEST_SIZE] {
+    let [s0, s1, s2, s3, s4] = *state;
+    let [a0, a1, a2, a3] = s0.to_le_bytes();
+    let [b0, b1, b2, b3] = s1.to_le_bytes();
+    let [c0, c1, c2, c3] = s2.to_le_bytes();
+    let [d0, d1, d2, d3] = s3.to_le_bytes();
+    let [e0, e1, e2, e3] = s4.to_le_bytes();
+    [
+        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3,
+    ]
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for Ripemd160 {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
