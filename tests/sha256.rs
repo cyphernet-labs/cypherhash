@@ -225,6 +225,7 @@ fn nist_fips_180_4_and_cavp_vectors() {
 
     for &(msg, expected_hex) in vectors {
         let expected = hex_to_bytes::<32>(expected_hex);
+        assert_eq!(::sha256::digest(msg), expected_hex);
         assert_eq!(sha256(msg), expected, "one-shot failed for len={}", msg.len());
         assert_eq!(fips_180_4_reference(msg), expected);
 
@@ -278,6 +279,7 @@ fn differential_and_chunk_invariance_sweep() {
     for len in 0..=buf.len() {
         let msg = &buf[..len];
         let expected = fips_180_4_reference(msg);
+        assert_eq!(expected, hex_to_bytes::<32>(&::sha256::digest(msg)));
         assert_eq!(sha256(msg), expected, "one-shot mismatch at len={len}");
 
         for chunk_size in [1, 2, 3, 7, 15, 31, 32, 55, 56, 63, 64, 65, 127, 128, 129] {

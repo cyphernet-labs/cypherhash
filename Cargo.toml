@@ -10,3 +10,6 @@ default = []
 std = []
 
 [dependencies]
+
+[dev-dependencies]
+sha256 = { version = "1.6", default-features = false }
