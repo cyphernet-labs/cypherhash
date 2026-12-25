@@ -8,9 +8,10 @@ use core::fmt::Write as _;
 use core::mem::size_of;
 
 use cypherhash::hmac::{
-    Hmac, HmacRipemd160, HmacSha256, IPAD, OPAD, ct_eq, hmac, hmac_ripemd160, hmac_sha256,
-    verify_hmac, verify_hmac_ripemd160, verify_hmac_ripemd160_truncated, verify_hmac_sha256,
-    verify_hmac_sha256_truncated, verify_hmac_slice, verify_hmac_truncated,
+    Hmac, HmacRipemd160, HmacSha3_256, HmacSha256, IPAD, OPAD, SimpleHmac, ct_eq, hmac,
+    hmac_ripemd160, hmac_sha3_256, hmac_sha256, verify_hmac, verify_hmac_ripemd160,
+    verify_hmac_ripemd160_truncated, verify_hmac_sha3_256, verify_hmac_sha3_256_truncated,
+    verify_hmac_sha256, verify_hmac_sha256_truncated, verify_hmac_slice, verify_hmac_truncated,
 };
 use cypherhash::ripemd160::{
     self, IV as RMD_IV, Ripemd160, compress_block as rmd_compress_block,
@@ -20,7 +21,8 @@ use cypherhash::sha256::{
     self, IV as SHA_IV, K as SHA_K, Sha256, compress_block as sha_compress_block,
     compress_blocks as sha_compress_blocks, sha256,
 };
-use cypherhash::{ByteArray, Digest, hash};
+use cypherhash::sha3_256::{self, KECCAK_RC, Sha3_256, keccak_f1600, sha3_256};
+use cypherhash::{ByteArray, Digest, Digest20, Digest32, MidstateDigest, hash, zeroize_bytes};
 
 const fn hex_nibble(b: u8) -> u8 {
     match b {
@@ -252,6 +254,72 @@ fn no_std_ripemd160_const_oneshot_streaming_and_hash160() {
     assert_eq!(prefix.chain_update(b"abc").finalize(), ABC);
 }
 
+#[test]
+fn no_std_sha3_256_const_oneshot_streaming_and_midstate() {
+    const EMPTY: [u8; 32] = sha3_256(b"");
+    const ABC: [u8; 32] = Sha3_256::digest(b"abc");
+
+    assert_eq!(
+        EMPTY,
+        hex::<32>(b"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+    );
+    assert_eq!(
+        ABC,
+        hex::<32>(b"3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+    );
+    assert_eq!(Sha3_256::digest(b"abc"), ABC);
+    assert_eq!(KECCAK_RC[0], 0x0000_0000_0000_0001);
+    assert_eq!(KECCAK_RC[23], 0x8000_0000_8000_8008);
+
+    let mut state = [0u64; 25];
+    keccak_f1600(&mut state);
+    assert_ne!(state, [0u64; 25]);
+
+    assert_eq!(
+        sha3_256(&[b'a'; 135]),
+        hex::<32>(b"8094bb53c44cfb1e67b7c30447f9a1c33696d2463ecc1d9c92538913392843c9")
+    );
+    assert_eq!(
+        sha3_256(&[b'a'; 136]),
+        hex::<32>(b"3fc5559f14db8e453a0a3091edbd2bc25e11528d81c66fa570a4efdcc2695ee1")
+    );
+
+    let mut payload = [0u8; 300];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(43).wrapping_add(9);
+    }
+    let expected = sha3_256(&payload);
+
+    for step in [1usize, 7, 64, 135, 136, 137] {
+        let mut hasher = Sha3_256::default();
+        for chunk in payload.chunks(step) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.bytes_hashed(), 300);
+        assert_eq!(hasher.finalize_reset(), expected);
+        assert_eq!(hasher.bytes_hashed(), 0);
+    }
+
+    let prefix = Sha3_256::new().chain_update(&payload[..136]);
+    assert_eq!(
+        Sha3_256::from_midstate(prefix.midstate(), 136)
+            .chain_update(&payload[136..])
+            .finalize(),
+        expected
+    );
+
+    // Confirm marker traits and zeroize_bytes work in strict `no_std`.
+    fn is_d20<D: Digest20>() {}
+    fn is_d32<D: Digest32>() {}
+    is_d20::<Ripemd160>();
+    is_d32::<Sha256>();
+    is_d32::<Sha3_256>();
+
+    let mut secret = [0xa5u8; 32];
+    zeroize_bytes(&mut secret);
+    assert_eq!(secret, [0u8; 32]);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StackXorDigest {
     state: [u64; 2],
@@ -283,7 +351,6 @@ impl Digest for StackXorDigest {
     const NAME: &'static str = "StackXor-128";
     type Output = [u8; 16];
     type Block = [u8; 32];
-    type State = [u64; 2];
 
     fn new() -> Self {
         Self {
@@ -316,6 +383,10 @@ impl Digest for StackXorDigest {
         out[8..].copy_from_slice(&self.state[1].to_le_bytes());
         out
     }
+}
+
+impl MidstateDigest for StackXorDigest {
+    type State = [u64; 2];
 
     fn bytes_hashed(&self) -> u64 {
         self.total
@@ -353,7 +424,7 @@ fn verify_byte_array_no_alloc<A: ByteArray>(expected_len: usize) {
     }
 }
 
-fn verify_digest_laws_no_alloc<D: Digest + PartialEq + core::fmt::Debug>() {
+fn verify_digest_laws_no_alloc<D: MidstateDigest + PartialEq + core::fmt::Debug>() {
     assert_eq!(D::BLOCK_SIZE, D::Block::LEN);
     assert_eq!(D::DIGEST_SIZE, D::Output::LEN);
     assert_eq!(D::default(), D::new());
@@ -387,7 +458,7 @@ fn verify_digest_laws_no_alloc<D: Digest + PartialEq + core::fmt::Debug>() {
     }
 }
 
-fn hkdf_no_alloc<D: Digest, const OKM_LEN: usize>(
+fn hkdf_no_alloc<D: MidstateDigest, const OKM_LEN: usize>(
     salt: &[u8],
     ikm: &[u8],
     info: &[u8],
@@ -469,6 +540,7 @@ fn no_std_digest_and_byte_array_generic_constructions() {
     verify_byte_array_no_alloc::<[u8; 128]>(128);
 
     verify_digest_laws_no_alloc::<Sha256>();
+    verify_digest_laws_no_alloc::<Sha3_256>();
     verify_digest_laws_no_alloc::<Ripemd160>();
     verify_digest_laws_no_alloc::<StackXorDigest>();
 
@@ -629,6 +701,28 @@ fn no_std_hmac_rfc4231_rfc2286_truncation_and_ct_eq() {
         r7_msg,
         &r7[..12]
     ));
+
+    // Official NIST CSRC HMAC-SHA3-256 Sample #1 (K < B) & Sample #4 (truncated 16B)
+    let mut k32 = [0u8; 32];
+    for (i, b) in k32.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let m1 = b"Sample message for keylen<blocklen";
+    let expected1 =
+        hex::<32>(b"4fe8e202c4f058e8dddc23d8c34e467343e23555e24fc2f025d598f558f67205");
+    assert_eq!(hmac_sha3_256(&k32, m1), expected1);
+    assert_eq!(SimpleHmac::<Sha3_256>::mac(k32, m1), expected1);
+    assert!(verify_hmac_sha3_256(&k32, m1, &expected1));
+
+    let m4 = b"Sample message for keylen<blocklen, with truncated tag";
+    let expected4_trunc = hex::<16>(b"c8dc7148d8c1423aa549105dafdf9cad");
+    assert!(verify_hmac_sha3_256_truncated(&k32, m4, &expected4_trunc));
+    assert!(!verify_hmac_sha3_256_truncated(&k32, m4, b""));
+    assert!(
+        HmacSha3_256::new(&k32)
+            .chain_update(m4)
+            .verify_truncated(&expected4_trunc)
+    );
 }
 
 #[test]
@@ -659,6 +753,16 @@ fn no_std_footprints_and_debug_without_alloc() {
     let mut rmd_dbg = StackFmtBuf::<512>::new();
     core::write!(rmd_dbg, "{:?}", Ripemd160::new()).unwrap();
     assert!(rmd_dbg.as_str().contains("Ripemd160"));
+
+    let mut sha3_dbg = StackFmtBuf::<1024>::new();
+    core::write!(sha3_dbg, "{:?}", Sha3_256::new()).unwrap();
+    assert!(sha3_dbg.as_str().contains("Sha3_256"));
+
+    let mut simple_dbg = StackFmtBuf::<256>::new();
+    core::write!(simple_dbg, "{:?}", SimpleHmac::<Sha3_256>::new(secret)).unwrap();
+    assert!(simple_dbg.as_str().contains("SimpleHmac"));
+    assert!(simple_dbg.as_str().contains("SHA3-256"));
+    assert!(!simple_dbg.as_str().contains("NO_STD_NO_ALLOC_SECRET"));
 }
 
 #[test]
@@ -701,6 +805,28 @@ fn no_std_ripemd160_update_rejects_overflow() {
     h.update(&[0u8; 64]);
 }
 
+#[test]
+#[should_panic(expected = "multiple of 136")]
+fn no_std_sha3_256_from_midstate_rejects_unaligned() {
+    let _ = Sha3_256::from_midstate([0u64; 25], 135);
+}
+
+#[test]
+#[should_panic(expected = "overflow")]
+fn no_std_sha3_256_update_rejects_overflow() {
+    let aligned_near_max = u64::MAX - (u64::MAX % (sha3_256::BLOCK_SIZE as u64));
+    let mut h = Sha3_256::from_midstate([0u64; 25], aligned_near_max);
+    h.update(&[0u8; sha3_256::BLOCK_SIZE]);
+}
+
+#[test]
+#[should_panic(expected = "overflow")]
+fn no_std_hmac_from_midstate_rejects_overflow() {
+    let state = HmacSha3_256::new(b"k").midstate();
+    let aligned_near_max = u64::MAX - (u64::MAX % (sha3_256::BLOCK_SIZE as u64));
+    let _ = HmacSha3_256::from_midstate(state, aligned_near_max);
+}
+
 #[cfg(feature = "amplify_io")]
 #[test]
 fn no_std_amplify_io_write_integration() {
@@ -729,21 +855,35 @@ fn no_std_amplify_io_write_integration() {
     assert_eq!(sha.count(), payload.len() as u64);
     assert_eq!(sha.into_writer().finalize(), sha256(payload));
 
-    // Ripemd160 via amplify_io::traits::Write & Read::take
+    // Ripemd160 via amplify_io::traits::Write (`write`, `write_all`, `flush`) & Read::take
     let mut rmd = Ripemd160::new();
     let mut limited = Cursor::new(b"abcdef").take(3);
     let mut three = [0u8; 3];
     limited.read_exact(&mut three).unwrap();
-    rmd.write_all(&three).unwrap();
+    assert_eq!(rmd.write(&three[..1]).unwrap(), 1);
+    rmd.write_all(&three[1..]).unwrap();
     rmd.flush().unwrap();
     assert_eq!(rmd.finalize(), ripemd160(b"abc"));
 
-    // Hmac<Sha256> and Hmac<Ripemd160> via amplify_io::traits::Write & core::write!
+    // Sha3_256 via amplify_io::traits::Write (`write`, `write_all`, `flush`)
+    let mut sha3 = Sha3_256::new();
+    assert_eq!(sha3.write(&payload[..17]).unwrap(), 17);
+    sha3.write_all(&payload[17..]).unwrap();
+    sha3.flush().unwrap();
+    assert_eq!(sha3.finalize(), sha3_256(payload));
+
+    // Hmac<Sha256>, Hmac<Sha3_256>, Hmac<Ripemd160>, and SimpleHmac via amplify_io::traits::Write
     let mut hmac256 = HmacSha256::new(key);
     assert_eq!(hmac256.write(b"alpha-").unwrap(), 6);
     core::write!(hmac256, "beta-{}", 42).unwrap();
     hmac256.flush().unwrap();
     assert_eq!(hmac256.finalize(), hmac_sha256(key, b"alpha-beta-42"));
+
+    let mut hmac3 = HmacSha3_256::new(key);
+    assert_eq!(hmac3.write(b"alpha-").unwrap(), 6);
+    hmac3.write_all(b"beta-42").unwrap();
+    hmac3.flush().unwrap();
+    assert_eq!(hmac3.finalize(), hmac_sha3_256(key, b"alpha-beta-42"));
 
     let mut hmac160 = WriteCounter::with(HmacRipemd160::new(key));
     stream_via_write(&mut hmac160, payload);
@@ -752,4 +892,10 @@ fn no_std_amplify_io_write_integration() {
         hmac160.into_writer().finalize(),
         hmac_ripemd160(key, payload)
     );
+
+    let mut simple3 = SimpleHmac::<Sha3_256>::new(key);
+    assert_eq!(simple3.write(b"alpha-").unwrap(), 6);
+    simple3.write_all(b"beta-42").unwrap();
+    simple3.flush().unwrap();
+    assert_eq!(simple3.finalize(), hmac_sha3_256(key, b"alpha-beta-42"));
 }

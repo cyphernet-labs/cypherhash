@@ -4,8 +4,11 @@
 //! - Generic higher-level constructions written once over `D: Digest` (`MerkleTree`, `HKDF`, `PBKDF2`)
 //! - Minimal external `Digest` implementation exercising all default trait methods with `Hmac<D>`
 
-use cypherhash::hmac::{Hmac, hmac};
-use cypherhash::{ByteArray, Digest, Ripemd160, Sha256, hash, ripemd160, sha256};
+use cypherhash::hmac::{Hmac, SimpleHmac, hmac};
+use cypherhash::{
+    ByteArray, Digest, HmacDigest, MidstateDigest, Ripemd160, Sha3_256, Sha256, hash, ripemd160,
+    sha3_256, sha256,
+};
 
 fn check_byte_array<A: ByteArray>(expected_len: usize) {
     assert_eq!(A::LEN, expected_len);
@@ -43,22 +46,30 @@ fn digest_metadata_and_const_inherent_parity() {
     assert_eq!(<Sha256 as Digest>::BLOCK_SIZE, 64);
     assert_eq!(<Sha256 as Digest>::DIGEST_SIZE, 32);
 
+    assert_eq!(Sha3_256::NAME, "SHA3-256");
+    assert_eq!(<Sha3_256 as Digest>::BLOCK_SIZE, 136);
+    assert_eq!(<Sha3_256 as Digest>::DIGEST_SIZE, 32);
+
     assert_eq!(Ripemd160::NAME, "RIPEMD-160");
     assert_eq!(<Ripemd160 as Digest>::BLOCK_SIZE, 64);
     assert_eq!(<Ripemd160 as Digest>::DIGEST_SIZE, 20);
 
     // Inherent `digest()` methods remain `const fn` while matching `<D as Digest>::digest` and `hash::<D>`.
     const C_SHA: [u8; 32] = Sha256::digest(b"abc");
+    const C_SHA3: [u8; 32] = Sha3_256::digest(b"abc");
     const C_RMD: [u8; 20] = Ripemd160::digest(b"abc");
     assert_eq!(C_SHA, sha256(b"abc"));
+    assert_eq!(C_SHA3, sha3_256(b"abc"));
     assert_eq!(C_RMD, ripemd160(b"abc"));
     assert_eq!(<Sha256 as Digest>::digest(b"abc"), C_SHA);
+    assert_eq!(<Sha3_256 as Digest>::digest(b"abc"), C_SHA3);
     assert_eq!(<Ripemd160 as Digest>::digest(b"abc"), C_RMD);
     assert_eq!(hash::<Sha256>(b"abc"), C_SHA);
+    assert_eq!(hash::<Sha3_256>(b"abc"), C_SHA3);
     assert_eq!(hash::<Ripemd160>(b"abc"), C_RMD);
 }
 
-fn verify_generic_digest_laws<D: Digest + PartialEq + core::fmt::Debug>() {
+fn verify_generic_digest_laws<D: MidstateDigest + PartialEq + core::fmt::Debug>() {
     assert_eq!(D::BLOCK_SIZE, D::Block::LEN);
     assert_eq!(D::DIGEST_SIZE, D::Output::LEN);
     assert_eq!(D::default(), D::new());
@@ -68,12 +79,17 @@ fn verify_generic_digest_laws<D: Digest + PartialEq + core::fmt::Debug>() {
         .map(|i| (i as u8).wrapping_mul(29).wrapping_add(5))
         .collect();
 
-    // 1. One-shot `D::digest`, `hash::<D>`, `finalize_reset`, and chunked streaming agree for 0..=520.
+    // 1. One-shot `D::digest`, `digest_concat`, `output_from_slice`, `hash::<D>`, `finalize_reset`, and streaming agree for 0..=520.
     let mut reusable = D::new();
     for len in 0..=520 {
         let msg = &payload[..len];
         let expected = D::digest(msg);
         assert_eq!(hash::<D>(msg), expected);
+        assert_eq!(D::output_from_slice(expected.as_ref()), Some(expected));
+        assert_eq!(D::output_from_slice(&expected.as_ref()[..D::DIGEST_SIZE - 1]), None);
+        if len >= 2 {
+            assert_eq!(D::digest_concat([&msg[..len / 2], &msg[len / 2..]]), expected);
+        }
 
         reusable.update(msg);
         assert_eq!(reusable.bytes_hashed(), len as u64);
@@ -122,6 +138,7 @@ fn verify_generic_digest_laws<D: Digest + PartialEq + core::fmt::Debug>() {
 #[test]
 fn generic_digest_streaming_chunk_and_midstate_laws() {
     verify_generic_digest_laws::<Sha256>();
+    verify_generic_digest_laws::<Sha3_256>();
     verify_generic_digest_laws::<Ripemd160>();
 }
 
@@ -156,8 +173,8 @@ fn merkle_root<D: Digest>(leaves: &[&[u8]]) -> D::Output {
     level[0]
 }
 
-/// Generic IETF RFC 5869 HKDF (`HKDF-Extract` + `HKDF-Expand`) parameterized over any `D: Digest`.
-fn hkdf<D: Digest>(salt: &[u8], ikm: &[u8], info: &[u8], okm_len: usize) -> Vec<u8> {
+/// Generic IETF RFC 5869 HKDF (`HKDF-Extract` + `HKDF-Expand`) parameterized over any `D: MidstateDigest`.
+fn hkdf<D: MidstateDigest>(salt: &[u8], ikm: &[u8], info: &[u8], okm_len: usize) -> Vec<u8> {
     let effective_salt = if salt.is_empty() {
         D::Output::zeroed()
     } else {
@@ -168,7 +185,7 @@ fn hkdf<D: Digest>(salt: &[u8], ikm: &[u8], info: &[u8], okm_len: usize) -> Vec<
     hkdf_expand::<D>(&prk, info, okm_len)
 }
 
-fn hkdf_expand<D: Digest>(prk: &D::Output, info: &[u8], okm_len: usize) -> Vec<u8> {
+fn hkdf_expand<D: MidstateDigest>(prk: &D::Output, info: &[u8], okm_len: usize) -> Vec<u8> {
     let n = okm_len.div_ceil(D::DIGEST_SIZE);
     assert!(n <= 255, "RFC 5869 HKDF output too long");
     let mut mac = Hmac::<D>::new(prk.as_ref());
@@ -189,8 +206,8 @@ fn hkdf_expand<D: Digest>(prk: &D::Output, info: &[u8], okm_len: usize) -> Vec<u
     okm
 }
 
-/// Generic RFC 8018 `PBKDF2-HMAC-D` parameterized over any `D: Digest`.
-fn pbkdf2<D: Digest>(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+/// Generic RFC 8018 `PBKDF2-HMAC-D` parameterized over any `D: MidstateDigest`.
+fn pbkdf2<D: MidstateDigest>(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
     assert!(iterations >= 1);
     let mut prf = Hmac::<D>::new(password);
     let blocks = dk_len.div_ceil(D::DIGEST_SIZE);
@@ -217,15 +234,18 @@ fn pbkdf2<D: Digest>(password: &[u8], salt: &[u8], iterations: u32, dk_len: usiz
 
 #[test]
 fn generic_merkle_hkdf_and_pbkdf2_over_all_hashes() {
-    // 1. Generic Merkle tree works identically for both Sha256 and Ripemd160.
+    // 1. Generic Merkle tree works identically for Sha256, Sha3_256, and Ripemd160.
     let leaves: &[&[u8]] = &[b"tx0", b"tx1", b"tx2", b"tx3", b"tx4"];
     let root256 = merkle_root::<Sha256>(leaves);
+    let root_sha3 = merkle_root::<Sha3_256>(leaves);
     let root160 = merkle_root::<Ripemd160>(leaves);
     assert_eq!(root256.len(), 32);
+    assert_eq!(root_sha3.len(), 32);
     assert_eq!(root160.len(), 20);
-    // Changing one leaf changes both Merkle roots.
+    // Changing one leaf changes all Merkle roots.
     let mutated: &[&[u8]] = &[b"tx0", b"tx1", b"tx2_tampered", b"tx3", b"tx4"];
     assert_ne!(merkle_root::<Sha256>(mutated), root256);
+    assert_ne!(merkle_root::<Sha3_256>(mutated), root_sha3);
     assert_ne!(merkle_root::<Ripemd160>(mutated), root160);
 
     // 2. Generic RFC 5869 HKDF Test Case 1 (`Sha256`) + Test Case 3 (`empty salt` -> `D::Output::zeroed()`).
@@ -248,11 +268,13 @@ fn generic_merkle_hkdf_and_pbkdf2_over_all_hashes() {
     ];
     assert_eq!(hkdf::<Sha256>(&[], &ikm1, &[], 42), expected_okm3);
 
-    // Same generic `hkdf` runs seamlessly over `Ripemd160`!
+    // Same generic `hkdf` runs seamlessly over `Sha3_256` and `Ripemd160`!
+    let okm_sha3 = hkdf::<Sha3_256>(&salt1, &ikm1, &info1, 50);
+    assert_eq!(okm_sha3.len(), 50);
     let okm_rmd = hkdf::<Ripemd160>(&salt1, &ikm1, &info1, 50);
     assert_eq!(okm_rmd.len(), 50);
 
-    // 3. Generic PBKDF2-HMAC-D matches RFC 7914 (`Sha256`) and runs identically for `Ripemd160`.
+    // 3. Generic PBKDF2-HMAC-D matches RFC 7914 (`Sha256`) and runs identically for `Sha3_256` and `Ripemd160`.
     let dk256 = pbkdf2::<Sha256>(b"passwd", b"salt", 2, 64);
     let expected_pbkdf2_c2: [u8; 64] = [
         0x2d, 0x41, 0x2f, 0x89, 0x6e, 0x76, 0x68, 0x5e, 0x30, 0xdf, 0x56, 0x9f, 0x0a, 0x74, 0x06,
@@ -262,8 +284,74 @@ fn generic_merkle_hkdf_and_pbkdf2_over_all_hashes() {
         0x63, 0xc6, 0x6f, 0x20,
     ];
     assert_eq!(dk256, expected_pbkdf2_c2);
+    let dk_sha3 = pbkdf2::<Sha3_256>(b"passwd", b"salt", 16, 48);
+    assert_eq!(dk_sha3.len(), 48);
     let dk160 = pbkdf2::<Ripemd160>(b"passwd", b"salt", 16, 48);
     assert_eq!(dk160.len(), 48);
+}
+
+fn verify_hmac_trait_surface<H: MidstateDigest>() {
+    let payload = b"trait-surface-hmac-message";
+    let empty_key_tag = hmac::<H>(&[], payload);
+
+    // `Default`, `Digest::new`, `Digest::update`, `Digest::chain_update`, `Digest::finalize`,
+    // `Digest::finalize_reset`, `Digest::reset`, `MidstateDigest::bytes_hashed`, and `HmacDigest::with_key`.
+    let mut h = Hmac::<H>::default();
+    assert_eq!(<Hmac<H> as Digest>::NAME, "HMAC");
+    assert_eq!(<Hmac<H> as MidstateDigest>::bytes_hashed(&h), 0);
+    <Hmac<H> as Digest>::update(&mut h, &payload[..9]);
+    assert_eq!(<Hmac<H> as MidstateDigest>::bytes_hashed(&h), 9);
+    <Hmac<H> as Digest>::reset(&mut h);
+    assert_eq!(<Hmac<H> as MidstateDigest>::bytes_hashed(&h), 0);
+    <Hmac<H> as Digest>::update(&mut h, payload);
+    assert_eq!(<Hmac<H> as Digest>::finalize_reset(&mut h), empty_key_tag);
+    assert_eq!(
+        <Hmac<H> as Digest>::finalize(<Hmac<H> as Digest>::chain_update(
+            <Hmac<H> as Digest>::new(),
+            payload
+        )),
+        empty_key_tag
+    );
+    assert_eq!(
+        <Hmac<H> as Digest>::digest_concat([&payload[..7], &payload[7..]]),
+        empty_key_tag
+    );
+    assert_eq!(
+        <Hmac<H> as HmacDigest<H>>::with_key(b"key-bytes")
+            .chain_update(payload)
+            .finalize(),
+        hmac::<H>(b"key-bytes", payload)
+    );
+
+    // Same trait surface for `SimpleHmac<H>`.
+    let mut s = SimpleHmac::<H>::default();
+    assert_eq!(<SimpleHmac<H> as Digest>::NAME, "HMAC");
+    <SimpleHmac<H> as Digest>::update(&mut s, payload);
+    assert_eq!(<SimpleHmac<H> as Digest>::finalize_reset(&mut s), empty_key_tag);
+    assert_eq!(
+        <SimpleHmac<H> as Digest>::finalize(<SimpleHmac<H> as Digest>::chain_update(
+            <SimpleHmac<H> as Digest>::new(),
+            payload
+        )),
+        empty_key_tag
+    );
+    assert_eq!(
+        SimpleHmac::<H>::mac_concat(b"key-bytes", [&payload[..5], &payload[5..]]),
+        hmac::<H>(b"key-bytes", payload)
+    );
+    assert_eq!(
+        <SimpleHmac<H> as HmacDigest<H>>::with_key(b"key-bytes")
+            .chain_update(payload)
+            .finalize(),
+        hmac::<H>(b"key-bytes", payload)
+    );
+}
+
+#[test]
+fn hmac_and_simple_hmac_trait_surfaces_all_hashes() {
+    verify_hmac_trait_surface::<Sha256>();
+    verify_hmac_trait_surface::<Sha3_256>();
+    verify_hmac_trait_surface::<Ripemd160>();
 }
 
 // ============================================================================
@@ -301,7 +389,6 @@ impl Digest for MinimalSpongeHash {
     // `reset`, and `digest` are ALL inherited from `Digest`'s default methods!
     type Output = [u8; 16];
     type Block = [u8; 32];
-    type State = [u64; 4];
 
     fn new() -> Self {
         Self {
@@ -334,6 +421,10 @@ impl Digest for MinimalSpongeHash {
         out[8..].copy_from_slice(&self.state[1].to_le_bytes());
         out
     }
+}
+
+impl MidstateDigest for MinimalSpongeHash {
+    type State = [u64; 4];
 
     fn bytes_hashed(&self) -> u64 {
         self.total

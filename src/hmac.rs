@@ -29,7 +29,9 @@
 //!   differences through [`core::hint::black_box`] barriers inside a `#[inline(never)]` loop so
 //!   optimizers cannot lower MAC tag comparison to an early-exiting `memcmp`/`bcmp`.
 
-use crate::{ByteArray, Digest, Ripemd160, Sha256};
+use crate::{
+    ByteArray, Digest, HmacDigest, MidstateDigest, Ripemd160, Sha3_256, Sha256, zeroize_bytes,
+};
 
 /// RFC 2104 / FIPS 198-1 inner padding byte (`0x36`).
 pub const IPAD: u8 = 0x36;
@@ -39,6 +41,9 @@ pub const OPAD: u8 = 0x5c;
 
 /// Type alias for [`Hmac`] instantiated with [`Sha256`] (`HMAC-SHA-256`, RFC 4231).
 pub type HmacSha256 = Hmac<Sha256>;
+
+/// Type alias for [`Hmac`] instantiated with [`Sha3_256`] (`HMAC-SHA3-256`).
+pub type HmacSha3_256 = Hmac<Sha3_256>;
 
 /// Type alias for [`Hmac`] instantiated with [`Ripemd160`] (`HMAC-RIPEMD-160`, RFC 2286).
 pub type HmacRipemd160 = Hmac<Ripemd160>;
@@ -76,19 +81,26 @@ const fn ct_verify_truncated(tag: &[u8], expected_prefix: &[u8]) -> bool {
     ct_eq(prefix, expected_prefix)
 }
 
-/// Generic streaming HMAC authenticator parameterized over any [`Digest`] `H`
-/// (e.g. `Hmac<Sha256>`, `Hmac<Ripemd160>`).
+/// Generic streaming HMAC authenticator parameterized over any [`MidstateDigest`] `H`
+/// (e.g. `Hmac<Sha256>`, `Hmac<Sha3_256>`, `Hmac<Ripemd160>`).
 ///
 /// Footprint is `size_of::<H>() + 2 * size_of::<H::State>()` bytes (`168` bytes for `Sha256`,
 /// `<= 136` bytes for `Ripemd160`) with zero heap allocations and zero raw key bytes retained.
 #[derive(Clone)]
-pub struct Hmac<H: Digest> {
+pub struct Hmac<H: MidstateDigest> {
     inner: H,
     ipad_state: H::State,
     opad_state: H::State,
 }
 
-impl<H: Digest> core::fmt::Debug for Hmac<H> {
+impl<H: MidstateDigest> Default for Hmac<H> {
+    #[inline]
+    fn default() -> Self {
+        Self::new(&[])
+    }
+}
+
+impl<H: MidstateDigest> core::fmt::Debug for Hmac<H> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Hmac")
             .field("algorithm", &H::NAME)
@@ -97,7 +109,7 @@ impl<H: Digest> core::fmt::Debug for Hmac<H> {
     }
 }
 
-impl<H: Digest> Hmac<H> {
+impl<H: MidstateDigest> Hmac<H> {
     /// Input key block size in bytes (`B` in RFC 2104).
     pub const BLOCK_SIZE: usize = H::BLOCK_SIZE;
 
@@ -178,20 +190,45 @@ impl<H: Digest> Hmac<H> {
     /// Completes the inner and outer hashes and returns the fixed-size authentication tag.
     #[inline]
     pub fn finalize(self) -> H::Output {
-        let inner_digest = self.inner.finalize();
-        finalize_outer::<H>(self.opad_state, &inner_digest)
+        let mut inner_digest = self.inner.finalize();
+        let tag = finalize_outer::<H>(self.opad_state, &inner_digest);
+        zeroize_bytes(inner_digest.as_mut());
+        tag
     }
 
     /// Completes the MAC computation, resets `self` back to its keyed initial state without
     /// recomputing key pads, and returns the fixed-size authentication tag.
     #[inline]
     pub fn finalize_reset(&mut self) -> H::Output {
-        let inner_digest = self.inner.finalize_reset();
+        let mut inner_digest = self.inner.finalize_reset();
         self.inner = H::from_midstate(self.ipad_state, H::BLOCK_SIZE as u64);
-        finalize_outer::<H>(self.opad_state, &inner_digest)
+        let tag = finalize_outer::<H>(self.opad_state, &inner_digest);
+        zeroize_bytes(inner_digest.as_mut());
+        tag
+    }
+
+    /// Computes `HMAC(key, data)` in one shot.
+    #[inline]
+    pub fn mac(key: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> H::Output {
+        Self::mac_concat(key, [data])
+    }
+
+    /// Computes `HMAC(key, m_0 || m_1 || ...)` over an iterator of byte chunks without
+    /// intermediate concatenation allocations.
+    #[inline]
+    pub fn mac_concat(
+        key: impl AsRef<[u8]>,
+        data: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> H::Output {
+        let mut mac = Self::new(key.as_ref());
+        for chunk in data {
+            mac.update(chunk.as_ref());
+        }
+        mac.finalize()
     }
 
     /// Finalizes `self` and verifies the full authentication tag in constant time.
+    #[must_use]
     #[inline]
     pub fn verify(self, expected: &H::Output) -> bool {
         let tag = self.finalize();
@@ -199,6 +236,7 @@ impl<H: Digest> Hmac<H> {
     }
 
     /// Finalizes and resets `self`, verifying the full authentication tag in constant time.
+    #[must_use]
     #[inline]
     pub fn verify_reset(&mut self, expected: &H::Output) -> bool {
         let tag = self.finalize_reset();
@@ -207,6 +245,7 @@ impl<H: Digest> Hmac<H> {
 
     /// Finalizes `self` and verifies a full-length slice tag (`expected.len() == H::DIGEST_SIZE`)
     /// in constant time.
+    #[must_use]
     #[inline]
     pub fn verify_slice(self, expected: &[u8]) -> bool {
         let tag = self.finalize();
@@ -215,6 +254,7 @@ impl<H: Digest> Hmac<H> {
 
     /// Finalizes `self` and verifies a non-empty leftmost-truncated tag
     /// (`1 <= expected_prefix.len() <= H::DIGEST_SIZE`) in constant time per RFC 2104 Section 5.
+    #[must_use]
     #[inline]
     pub fn verify_truncated(self, expected_prefix: &[u8]) -> bool {
         let tag = self.finalize();
@@ -222,8 +262,83 @@ impl<H: Digest> Hmac<H> {
     }
 }
 
+impl<H: MidstateDigest> Digest for Hmac<H> {
+    const NAME: &'static str = "HMAC";
+
+    type Output = H::Output;
+    type Block = H::Block;
+
+    const BLOCK_SIZE: usize = H::BLOCK_SIZE;
+    const DIGEST_SIZE: usize = H::DIGEST_SIZE;
+
+    #[inline]
+    fn new() -> Self {
+        Self::new(&[])
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        Self::update(self, data);
+    }
+
+    #[inline]
+    fn chain_update(self, data: &[u8]) -> Self {
+        Self::chain_update(self, data)
+    }
+
+    #[inline]
+    fn finalize(self) -> Self::Output {
+        Self::finalize(self)
+    }
+
+    #[inline]
+    fn finalize_reset(&mut self) -> Self::Output {
+        Self::finalize_reset(self)
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        Self::reset(self);
+    }
+}
+
+impl<H: MidstateDigest> MidstateDigest for Hmac<H> {
+    type State = (H::State, H::State, H::State);
+
+    #[inline]
+    fn bytes_hashed(&self) -> u64 {
+        Self::bytes_hashed(self)
+    }
+
+    #[inline]
+    fn midstate(&self) -> Self::State {
+        (self.inner.midstate(), self.ipad_state, self.opad_state)
+    }
+
+    #[inline]
+    fn from_midstate(state: Self::State, bytes_compressed: u64) -> Self {
+        let () = Self::INVARIANTS;
+        let (inner_state, ipad_state, opad_state) = state;
+        let inner_bytes = bytes_compressed
+            .checked_add(H::BLOCK_SIZE as u64)
+            .expect("HMAC midstate byte count overflow");
+        Self {
+            inner: H::from_midstate(inner_state, inner_bytes),
+            ipad_state,
+            opad_state,
+        }
+    }
+}
+
+impl<H: MidstateDigest> HmacDigest<H> for Hmac<H> {
+    #[inline]
+    fn with_key(key: impl AsRef<[u8]>) -> Self {
+        Self::new(key.as_ref())
+    }
+}
+
 #[cfg(feature = "std")]
-impl<H: Digest> std::io::Write for Hmac<H> {
+impl<H: MidstateDigest> std::io::Write for Hmac<H> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.update(buf);
@@ -237,7 +352,7 @@ impl<H: Digest> std::io::Write for Hmac<H> {
 }
 
 #[cfg(feature = "amplify_io")]
-impl<H: Digest> amplify_io::traits::Write for Hmac<H> {
+impl<H: MidstateDigest> amplify_io::traits::Write for Hmac<H> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> amplify_io::IoResult<usize> {
         self.update(buf);
@@ -256,30 +371,261 @@ impl<H: Digest> amplify_io::traits::Write for Hmac<H> {
     }
 }
 
-/// Computes `HMAC-H(key, data)` in one shot for any [`Digest`] `H`
-/// (e.g. `hmac::<Sha256>(key, data)` or `hmac::<Ripemd160>(key, data)`).
+/// Generic RFC 2104 HMAC engine constructed over any [`Digest`] implementation `H`, including
+/// digests that do not expose block-boundary midstates (e.g. external wrappers).
+///
+/// Keyed inner and outer hash states are redacted in [`Debug`] output so key-derived midstates
+/// cannot be leaked into logs, and temporary key-pad and inner-digest buffers are scrubbed via
+/// [`zeroize_bytes`] using only a stack-allocated `H::Block` buffer.
+#[derive(Clone)]
+pub struct SimpleHmac<H: Digest> {
+    iengine: H,
+    oengine: H,
+}
+
+impl<H: Digest> Default for SimpleHmac<H> {
+    #[inline]
+    fn default() -> Self {
+        Self::new(&[])
+    }
+}
+
+impl<H: Digest> core::fmt::Debug for SimpleHmac<H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SimpleHmac")
+            .field("algorithm", &H::NAME)
+            .field("block_size", &H::BLOCK_SIZE)
+            .field("digest_size", &H::DIGEST_SIZE)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<H: Digest> SimpleHmac<H> {
+    /// Input key block size in bytes (`B` in RFC 2104).
+    pub const BLOCK_SIZE: usize = H::BLOCK_SIZE;
+
+    /// Output authentication tag size in bytes (`L` in RFC 2104).
+    pub const DIGEST_SIZE: usize = H::DIGEST_SIZE;
+
+    const INVARIANTS: () = {
+        assert!(
+            H::BLOCK_SIZE == H::Block::LEN,
+            "Digest::BLOCK_SIZE must equal Digest::Block::LEN"
+        );
+        assert!(
+            H::DIGEST_SIZE == H::Output::LEN,
+            "Digest::DIGEST_SIZE must equal Digest::Output::LEN"
+        );
+        assert!(H::BLOCK_SIZE > 0, "Digest::BLOCK_SIZE must be non-zero");
+        assert!(H::DIGEST_SIZE > 0, "Digest::DIGEST_SIZE must be non-zero");
+        assert!(
+            H::DIGEST_SIZE <= H::BLOCK_SIZE,
+            "RFC 2104 requires Digest::DIGEST_SIZE <= Digest::BLOCK_SIZE"
+        );
+    };
+
+    /// Initializes a new [`SimpleHmac`] instance keyed with `key` according to RFC 2104.
+    ///
+    /// Keys longer than `H::BLOCK_SIZE` are first hashed using `H::digest`, and temporary key-pad
+    /// buffers are scrubbed from stack memory before returning.
+    #[inline]
+    pub fn new(key: &[u8]) -> Self {
+        let () = Self::INVARIANTS;
+        let mut iengine = H::new();
+        let mut oengine = H::new();
+
+        let mut pad = H::Block::splat(IPAD);
+        if key.len() <= H::BLOCK_SIZE {
+            xor_key_into_pad(pad.as_mut(), key);
+        } else {
+            let mut hashed_key = H::digest(key);
+            xor_key_into_pad(pad.as_mut(), hashed_key.as_ref());
+            zeroize_bytes(hashed_key.as_mut());
+        }
+
+        iengine.update(pad.as_ref());
+        flip_ipad_to_opad(pad.as_mut());
+        oengine.update(pad.as_ref());
+        zeroize_bytes(pad.as_mut());
+
+        Self { iengine, oengine }
+    }
+
+    /// Initializes a new [`SimpleHmac`] instance keyed with `key` according to RFC 2104.
+    #[inline]
+    pub fn keyed(key: impl AsRef<[u8]>) -> Self {
+        Self::new(key.as_ref())
+    }
+
+    /// Absorbs `data` into the inner hash stream.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.iengine.update(data);
+    }
+
+    /// Absorbs `data` and returns `self` for method chaining.
+    #[inline]
+    pub fn chain_update(mut self, data: &[u8]) -> Self {
+        self.update(data);
+        self
+    }
+
+    /// Completes the inner and outer hashes, scrubbing the inner digest buffer, and returns the
+    /// fixed-size authentication tag.
+    #[inline]
+    pub fn finalize(mut self) -> H::Output {
+        let mut inner_digest = self.iengine.finalize();
+        self.oengine.update(inner_digest.as_ref());
+        zeroize_bytes(inner_digest.as_mut());
+        self.oengine.finalize()
+    }
+
+    /// Computes `HMAC(key, data)` in one shot.
+    #[inline]
+    pub fn mac(key: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> H::Output {
+        Self::mac_concat(key, [data])
+    }
+
+    /// Computes `HMAC(key, m_0 || m_1 || ...)` over an iterator of byte chunks without
+    /// intermediate concatenation allocations.
+    #[inline]
+    pub fn mac_concat(
+        key: impl AsRef<[u8]>,
+        data: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> H::Output {
+        let mut mac = Self::keyed(key);
+        for chunk in data {
+            mac.update(chunk.as_ref());
+        }
+        mac.finalize()
+    }
+
+    /// Finalizes `self` and verifies `expected` in constant time.
+    #[must_use]
+    #[inline]
+    pub fn verify(self, expected: &H::Output) -> bool {
+        let tag = self.finalize();
+        ct_eq(tag.as_ref(), expected.as_ref())
+    }
+
+    /// Finalizes `self` and verifies a full-length tag slice (`expected.len() == H::DIGEST_SIZE`)
+    /// in constant time.
+    #[must_use]
+    #[inline]
+    pub fn verify_slice(self, expected: &[u8]) -> bool {
+        let tag = self.finalize();
+        ct_eq(tag.as_ref(), expected)
+    }
+
+    /// Finalizes `self` and verifies a non-empty leftmost-truncated tag
+    /// (`1 <= expected_prefix.len() <= H::DIGEST_SIZE`) in constant time per RFC 2104 Section 5.
+    #[must_use]
+    #[inline]
+    pub fn verify_truncated(self, expected_prefix: &[u8]) -> bool {
+        let tag = self.finalize();
+        ct_verify_truncated(tag.as_ref(), expected_prefix)
+    }
+}
+
+#[cfg(feature = "std")]
+impl<H: Digest> std::io::Write for SimpleHmac<H> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "amplify_io")]
+impl<H: Digest> amplify_io::traits::Write for SimpleHmac<H> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> amplify_io::IoResult<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> amplify_io::IoResult<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> amplify_io::IoResult<()> {
+        self.update(buf);
+        Ok(())
+    }
+}
+
+impl<H: Digest> Digest for SimpleHmac<H> {
+    const NAME: &'static str = "HMAC";
+
+    type Output = H::Output;
+    type Block = H::Block;
+
+    const BLOCK_SIZE: usize = H::BLOCK_SIZE;
+    const DIGEST_SIZE: usize = H::DIGEST_SIZE;
+
+    #[inline]
+    fn new() -> Self {
+        Self::new(&[])
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        Self::update(self, data);
+    }
+
+    #[inline]
+    fn chain_update(self, data: &[u8]) -> Self {
+        Self::chain_update(self, data)
+    }
+
+    #[inline]
+    fn finalize(self) -> Self::Output {
+        Self::finalize(self)
+    }
+}
+
+impl<H: Digest> HmacDigest<H> for SimpleHmac<H> {
+    #[inline]
+    fn with_key(key: impl AsRef<[u8]>) -> Self {
+        Self::new(key.as_ref())
+    }
+}
+
+/// Computes `HMAC-H(key, data)` in one shot for any [`MidstateDigest`] `H`
+/// (e.g. `hmac::<Sha256>(key, data)`, `hmac::<Sha3_256>(key, data)`, or `hmac::<Ripemd160>(key, data)`).
 #[inline]
-pub fn hmac<H: Digest>(key: &[u8], data: &[u8]) -> H::Output {
+pub fn hmac<H: MidstateDigest>(key: &[u8], data: &[u8]) -> H::Output {
     Hmac::<H>::new(key).chain_update(data).finalize()
 }
 
 /// Computes `HMAC-H(key, data)` and verifies `expected` in constant time.
 #[inline]
-pub fn verify_hmac<H: Digest>(key: &[u8], data: &[u8], expected: &H::Output) -> bool {
+pub fn verify_hmac<H: MidstateDigest>(key: &[u8], data: &[u8], expected: &H::Output) -> bool {
     Hmac::<H>::new(key).chain_update(data).verify(expected)
 }
 
 /// Computes `HMAC-H(key, data)` and verifies a full-length slice tag
 /// (`expected.len() == H::DIGEST_SIZE`) in constant time.
 #[inline]
-pub fn verify_hmac_slice<H: Digest>(key: &[u8], data: &[u8], expected: &[u8]) -> bool {
+pub fn verify_hmac_slice<H: MidstateDigest>(key: &[u8], data: &[u8], expected: &[u8]) -> bool {
     Hmac::<H>::new(key).chain_update(data).verify_slice(expected)
 }
 
 /// Computes `HMAC-H(key, data)` and verifies a non-empty leftmost-truncated tag
 /// (`1 <= expected_prefix.len() <= H::DIGEST_SIZE`) in constant time per RFC 2104 Section 5.
 #[inline]
-pub fn verify_hmac_truncated<H: Digest>(key: &[u8], data: &[u8], expected_prefix: &[u8]) -> bool {
+pub fn verify_hmac_truncated<H: MidstateDigest>(
+    key: &[u8],
+    data: &[u8],
+    expected_prefix: &[u8],
+) -> bool {
     Hmac::<H>::new(key)
         .chain_update(data)
         .verify_truncated(expected_prefix)
@@ -289,6 +635,12 @@ pub fn verify_hmac_truncated<H: Digest>(key: &[u8], data: &[u8], expected_prefix
 #[inline]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; Sha256::DIGEST_SIZE] {
     hmac::<Sha256>(key, data)
+}
+
+/// Convenience alias for `hmac::<Sha3_256>(key, data)`.
+#[inline]
+pub fn hmac_sha3_256(key: &[u8], data: &[u8]) -> [u8; Sha3_256::DIGEST_SIZE] {
+    hmac::<Sha3_256>(key, data)
 }
 
 /// Convenience alias for `hmac::<Ripemd160>(key, data)`.
@@ -313,6 +665,22 @@ pub fn verify_hmac_sha256_truncated(key: &[u8], data: &[u8], expected_prefix: &[
     verify_hmac_truncated::<Sha256>(key, data, expected_prefix)
 }
 
+/// Convenience alias for `verify_hmac::<Sha3_256>(key, data, expected)`.
+#[inline]
+pub fn verify_hmac_sha3_256(
+    key: &[u8],
+    data: &[u8],
+    expected: &[u8; Sha3_256::DIGEST_SIZE],
+) -> bool {
+    verify_hmac::<Sha3_256>(key, data, expected)
+}
+
+/// Convenience alias for `verify_hmac_truncated::<Sha3_256>(key, data, expected_prefix)`.
+#[inline]
+pub fn verify_hmac_sha3_256_truncated(key: &[u8], data: &[u8], expected_prefix: &[u8]) -> bool {
+    verify_hmac_truncated::<Sha3_256>(key, data, expected_prefix)
+}
+
 /// Convenience alias for `verify_hmac::<Ripemd160>(key, data, expected)`.
 #[inline]
 pub fn verify_hmac_ripemd160(
@@ -331,13 +699,14 @@ pub fn verify_hmac_ripemd160_truncated(key: &[u8], data: &[u8], expected_prefix:
 
 /// Derives `(ipad_state, opad_state)` from `key` using a single `H::Block` stack buffer.
 #[inline]
-fn derive_key_states<H: Digest>(key: &[u8]) -> (H::State, H::State) {
+fn derive_key_states<H: MidstateDigest>(key: &[u8]) -> (H::State, H::State) {
     let mut pad = H::Block::splat(IPAD);
     if key.len() <= H::BLOCK_SIZE {
         xor_key_into_pad(pad.as_mut(), key);
     } else {
-        let hashed_key = H::digest(key);
+        let mut hashed_key = H::digest(key);
         xor_key_into_pad(pad.as_mut(), hashed_key.as_ref());
+        zeroize_bytes(hashed_key.as_mut());
     }
 
     let mut hasher = H::new();
@@ -348,13 +717,14 @@ fn derive_key_states<H: Digest>(key: &[u8]) -> (H::State, H::State) {
     hasher.reset();
     hasher.update(pad.as_ref());
     let opad_state = hasher.midstate();
+    zeroize_bytes(pad.as_mut());
 
     (ipad_state, opad_state)
 }
 
 /// Completes the outer hash `H((K_0 ^ opad) || inner_digest)` from the precomputed `opad_state`.
 #[inline]
-fn finalize_outer<H: Digest>(opad_state: H::State, inner_digest: &H::Output) -> H::Output {
+fn finalize_outer<H: MidstateDigest>(opad_state: H::State, inner_digest: &H::Output) -> H::Output {
     let mut outer = H::from_midstate(opad_state, H::BLOCK_SIZE as u64);
     outer.update(inner_digest.as_ref());
     outer.finalize()

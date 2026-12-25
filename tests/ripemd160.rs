@@ -474,7 +474,8 @@ fn std_and_amplify_io_write_coexist() {
 
     let mut hasher = Ripemd160::new();
     StdWrite::write_all(&mut hasher, b"abcdbcdecdefdefgefghfghighij").unwrap();
-    AmpWrite::write_all(&mut hasher, b"hijkijkljklmklmnlmnomnopnopq").unwrap();
+    assert_eq!(AmpWrite::write(&mut hasher, b"hijkijkljklm").unwrap(), 12);
+    AmpWrite::write_all(&mut hasher, b"klmnlmnomnopnopq").unwrap();
     AmpWrite::flush(&mut hasher).unwrap();
     assert_eq!(hasher.finalize(), STREAMING_CONST);
 }

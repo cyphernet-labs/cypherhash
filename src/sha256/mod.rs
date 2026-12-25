@@ -285,7 +285,6 @@ impl crate::Digest for Sha256 {
 
     type Output = [u8; DIGEST_SIZE];
     type Block = [u8; BLOCK_SIZE];
-    type State = [u32; 8];
 
     const BLOCK_SIZE: usize = BLOCK_SIZE;
     const DIGEST_SIZE: usize = DIGEST_SIZE;
@@ -321,6 +320,15 @@ impl crate::Digest for Sha256 {
     }
 
     #[inline]
+    fn digest(data: &[u8]) -> Self::Output {
+        sha256(data)
+    }
+}
+
+impl crate::MidstateDigest for Sha256 {
+    type State = [u32; 8];
+
+    #[inline]
     fn bytes_hashed(&self) -> u64 {
         Self::bytes_hashed(self)
     }
@@ -334,9 +342,6 @@ impl crate::Digest for Sha256 {
     fn from_midstate(state: Self::State, bytes_compressed: u64) -> Self {
         Self::from_midstate(state, bytes_compressed)
     }
-
-    #[inline]
-    fn digest(data: &[u8]) -> Self::Output {
-        sha256(data)
-    }
 }
+
+impl crate::Digest32 for Sha256 {}

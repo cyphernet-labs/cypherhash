@@ -3,11 +3,12 @@
 
 use core::mem::size_of;
 use cypherhash::hmac::{
-    Hmac, HmacRipemd160, HmacSha256, IPAD, OPAD, ct_eq, hmac, hmac_ripemd160, hmac_sha256,
-    verify_hmac, verify_hmac_ripemd160, verify_hmac_ripemd160_truncated, verify_hmac_sha256,
-    verify_hmac_sha256_truncated, verify_hmac_slice, verify_hmac_truncated,
+    Hmac, HmacRipemd160, HmacSha3_256, HmacSha256, IPAD, OPAD, SimpleHmac, ct_eq, hmac,
+    hmac_ripemd160, hmac_sha3_256, hmac_sha256, verify_hmac, verify_hmac_ripemd160,
+    verify_hmac_ripemd160_truncated, verify_hmac_sha3_256, verify_hmac_sha3_256_truncated,
+    verify_hmac_sha256, verify_hmac_sha256_truncated, verify_hmac_slice, verify_hmac_truncated,
 };
-use cypherhash::{Digest, Ripemd160, Sha256};
+use cypherhash::{Digest, MidstateDigest, Ripemd160, Sha3_256, Sha256};
 
 /// Literal textbook RFC 2104 oracle written generically over any `H: Digest`:
 /// `H((K_0 ^ 0x5c) || H((K_0 ^ 0x36) || m))`.
@@ -41,10 +42,14 @@ fn rfc2104_constants_and_in_place_pad_flip_exhaustive() {
     assert_eq!(OPAD, 0x5c);
     assert_eq!(Hmac::<Sha256>::BLOCK_SIZE, 64);
     assert_eq!(Hmac::<Sha256>::DIGEST_SIZE, 32);
+    assert_eq!(Hmac::<Sha3_256>::BLOCK_SIZE, 136);
+    assert_eq!(Hmac::<Sha3_256>::DIGEST_SIZE, 32);
     assert_eq!(Hmac::<Ripemd160>::BLOCK_SIZE, 64);
     assert_eq!(Hmac::<Ripemd160>::DIGEST_SIZE, 20);
     assert_eq!(HmacSha256::BLOCK_SIZE, 64);
     assert_eq!(HmacSha256::DIGEST_SIZE, 32);
+    assert_eq!(HmacSha3_256::BLOCK_SIZE, 136);
+    assert_eq!(HmacSha3_256::DIGEST_SIZE, 32);
     assert_eq!(HmacRipemd160::BLOCK_SIZE, 64);
     assert_eq!(HmacRipemd160::DIGEST_SIZE, 20);
 
@@ -65,7 +70,7 @@ fn rfc2104_constants_and_in_place_pad_flip_exhaustive() {
     }
 }
 
-fn assert_textbook_sweep<H: Digest>() {
+fn assert_textbook_sweep<H: MidstateDigest>() {
     let keys: &[&[u8]] = &[
         b"",
         b"\x0b",
@@ -106,6 +111,7 @@ fn assert_textbook_sweep<H: Digest>() {
 #[test]
 fn textbook_oracle_sweep_0_to_512_bytes() {
     assert_textbook_sweep::<Sha256>();
+    assert_textbook_sweep::<Sha3_256>();
     assert_textbook_sweep::<Ripemd160>();
 
     // Convenience aliases forward identically to generic `hmac::<H>`.
@@ -114,12 +120,16 @@ fn textbook_oracle_sweep_0_to_512_bytes() {
         hmac::<Sha256>(b"key", b"The quick brown fox jumps over the lazy dog")
     );
     assert_eq!(
+        hmac_sha3_256(b"key", b"The quick brown fox jumps over the lazy dog"),
+        hmac::<Sha3_256>(b"key", b"The quick brown fox jumps over the lazy dog")
+    );
+    assert_eq!(
         hmac_ripemd160(b"key", b"The quick brown fox jumps over the lazy dog"),
         hmac::<Ripemd160>(b"key", b"The quick brown fox jumps over the lazy dog")
     );
 }
 
-fn assert_key_normalization_identities<H: Digest>() {
+fn assert_key_normalization_identities<H: MidstateDigest>() {
     let msg = b"Algebraic key normalization test across block boundary!";
     let b = H::BLOCK_SIZE;
 
@@ -171,6 +181,7 @@ fn assert_key_normalization_identities<H: Digest>() {
 #[test]
 fn rfc2104_key_normalization_identities() {
     assert_key_normalization_identities::<Sha256>();
+    assert_key_normalization_identities::<Sha3_256>();
     assert_key_normalization_identities::<Ripemd160>();
 }
 
@@ -178,9 +189,11 @@ fn rfc2104_key_normalization_identities() {
 fn footprint_and_debug_secret_redaction() {
     assert_eq!(size_of::<Hmac<Sha256>>(), size_of::<Sha256>() + 64);
     assert_eq!(size_of::<Hmac<Sha256>>(), 168);
+    assert_eq!(size_of::<Hmac<Sha3_256>>(), size_of::<Sha3_256>() + 400);
     assert_eq!(size_of::<Hmac<Ripemd160>>(), size_of::<Ripemd160>() + 40);
     assert!(size_of::<Hmac<Ripemd160>>() <= 136);
     assert_eq!(size_of::<HmacSha256>(), size_of::<Hmac<Sha256>>());
+    assert_eq!(size_of::<HmacSha3_256>(), size_of::<Hmac<Sha3_256>>());
     assert_eq!(size_of::<HmacRipemd160>(), size_of::<Hmac<Ripemd160>>());
 
     let secret_key = b"TOP_SECRET_MASTER_HMAC_KEY_DO_NOT_LOG_1234567890";
@@ -208,6 +221,26 @@ fn footprint_and_debug_secret_redaction() {
     let (ipad160, opad160) = mac160.key_states();
     assert!(!dbg160.contains(&ipad160[0].to_string()));
     assert!(!dbg160.contains(&opad160[0].to_string()));
+
+    let mut mac_sha3 = Hmac::<Sha3_256>::new(secret_key);
+    mac_sha3.update(b"payload123");
+    let dbg_sha3 = format!("{mac_sha3:?}");
+    assert!(dbg_sha3.contains("Hmac"));
+    assert!(dbg_sha3.contains("SHA3-256"));
+    assert!(dbg_sha3.contains("bytes_hashed: 10"));
+    assert!(!dbg_sha3.contains("ipad_state"));
+    assert!(!dbg_sha3.contains("opad_state"));
+    assert!(!dbg_sha3.contains("TOP_SECRET"));
+    let (ipad3, opad3) = mac_sha3.key_states();
+    assert!(!dbg_sha3.contains(&ipad3[0].to_string()));
+    assert!(!dbg_sha3.contains(&opad3[0].to_string()));
+
+    let simple_dbg = format!("{:?}", SimpleHmac::<Sha3_256>::new(secret_key));
+    assert!(simple_dbg.contains("SimpleHmac"));
+    assert!(simple_dbg.contains("SHA3-256"));
+    assert!(!simple_dbg.contains("iengine"));
+    assert!(!simple_dbg.contains("oengine"));
+    assert!(!simple_dbg.contains("TOP_SECRET"));
 }
 
 #[test]
@@ -216,6 +249,7 @@ fn constant_time_verification_exhaustive_bit_flips_and_truncation() {
     let msg = b"authenticated message body spanning more than one 64-byte block of input data!";
 
     let tag256 = hmac::<Sha256>(key, msg);
+    let tag_sha3 = hmac::<Sha3_256>(key, msg);
     let tag160 = hmac::<Ripemd160>(key, msg);
 
     assert!(Hmac::<Sha256>::new(key).chain_update(msg).verify(&tag256));
@@ -227,6 +261,12 @@ fn constant_time_verification_exhaustive_bit_flips_and_truncation() {
     assert!(verify_hmac::<Sha256>(key, msg, &tag256));
     assert!(verify_hmac_slice::<Sha256>(key, msg, &tag256));
     assert!(verify_hmac_sha256(key, msg, &tag256));
+
+    assert!(Hmac::<Sha3_256>::new(key).chain_update(msg).verify(&tag_sha3));
+    assert!(verify_hmac::<Sha3_256>(key, msg, &tag_sha3));
+    assert!(verify_hmac_slice::<Sha3_256>(key, msg, &tag_sha3));
+    assert!(verify_hmac_sha3_256(key, msg, &tag_sha3));
+    assert!(SimpleHmac::<Sha3_256>::new(key).chain_update(msg).verify(&tag_sha3));
 
     assert!(
         Hmac::<Ripemd160>::new(key)
@@ -256,6 +296,15 @@ fn constant_time_verification_exhaustive_bit_flips_and_truncation() {
                 .chain_update(msg)
                 .verify_slice(&forged)
         );
+    }
+
+    // Flipping any single bit among all 256 bits of HMAC-SHA3-256 MUST fail verification.
+    for bit in 0..256 {
+        let mut forged = tag_sha3;
+        forged[bit / 8] ^= 1u8 << (bit % 8);
+        assert!(!verify_hmac::<Sha3_256>(key, msg, &forged));
+        assert!(!verify_hmac_sha3_256(key, msg, &forged));
+        assert!(!SimpleHmac::<Sha3_256>::new(key).chain_update(msg).verify(&forged));
     }
 
     // Flipping any single bit among all 160 bits of HMAC-RIPEMD-160 MUST fail verification.
@@ -329,6 +378,15 @@ fn constant_time_verification_exhaustive_bit_flips_and_truncation() {
     overlong256.push(0x00);
     assert!(!verify_hmac_truncated::<Sha256>(key, msg, &overlong256));
     assert!(!verify_hmac_slice::<Sha256>(key, msg, &overlong256));
+
+    let mut overlong_sha3 = tag_sha3.to_vec();
+    overlong_sha3.push(0x00);
+    assert!(!verify_hmac_sha3_256_truncated(key, msg, b""));
+    assert!(!verify_hmac_sha3_256_truncated(key, msg, &overlong_sha3));
+    assert!(!verify_hmac_slice::<Sha3_256>(key, msg, &overlong_sha3));
+    for tlen in 1..=32 {
+        assert!(verify_hmac_sha3_256_truncated(key, msg, &tag_sha3[..tlen]));
+    }
 
     let mut overlong160 = tag160.to_vec();
     overlong160.push(0x00);
@@ -442,7 +500,6 @@ impl Digest for WideHash384 {
 
     type Output = [u8; 48];
     type Block = [u8; 128];
-    type State = [u64; 8];
 
     fn new() -> Self {
         Self {
@@ -497,6 +554,10 @@ impl Digest for WideHash384 {
         }
         out
     }
+}
+
+impl MidstateDigest for WideHash384 {
+    type State = [u64; 8];
 
     fn bytes_hashed(&self) -> u64 {
         self.bytes_hashed
@@ -550,7 +611,6 @@ impl Digest for DenseDigest60 {
     // (`(K_0 ^ opad) || inner_digest`) spans TWO outer blocks instead of one!
     type Output = [u8; 60];
     type Block = [u8; 64];
-    type State = [u32; 15];
 
     fn new() -> Self {
         Self {
@@ -607,6 +667,10 @@ impl Digest for DenseDigest60 {
         }
         out
     }
+}
+
+impl MidstateDigest for DenseDigest60 {
+    type State = [u32; 15];
 
     fn bytes_hashed(&self) -> u64 {
         self.bytes_hashed
@@ -661,21 +725,37 @@ fn std_io_write_support() {
     let payload: Vec<u8> = (0..1000).map(|i| (i & 0xff) as u8).collect();
 
     let mut wg256 = Hmac::<Sha256>::new(key);
+    let mut wg3 = Hmac::<Sha3_256>::new(key);
     let mut wg160 = Hmac::<Ripemd160>::new(key);
     let mut wg384 = Hmac::<WideHash384>::new(key);
+    let mut sg256 = SimpleHmac::<Sha256>::new(key);
+    let mut sg3 = SimpleHmac::<Sha3_256>::new(key);
+    let mut sg160 = SimpleHmac::<Ripemd160>::new(key);
 
     for chunk in payload.chunks(73) {
-        wg256.write_all(chunk).unwrap();
+        assert_eq!(wg256.write(chunk).unwrap(), chunk.len());
+        assert_eq!(wg3.write(chunk).unwrap(), chunk.len());
         wg160.write_all(chunk).unwrap();
         wg384.write_all(chunk).unwrap();
+        assert_eq!(sg256.write(chunk).unwrap(), chunk.len());
+        sg3.write_all(chunk).unwrap();
+        sg160.write_all(chunk).unwrap();
     }
     wg256.flush().unwrap();
+    wg3.flush().unwrap();
     wg160.flush().unwrap();
     wg384.flush().unwrap();
+    sg256.flush().unwrap();
+    sg3.flush().unwrap();
+    sg160.flush().unwrap();
 
     assert_eq!(wg256.finalize(), hmac::<Sha256>(key, &payload));
+    assert_eq!(wg3.finalize(), hmac::<Sha3_256>(key, &payload));
     assert_eq!(wg160.finalize(), hmac::<Ripemd160>(key, &payload));
     assert_eq!(wg384.finalize(), hmac::<WideHash384>(key, &payload));
+    assert_eq!(sg256.finalize(), hmac::<Sha256>(key, &payload));
+    assert_eq!(sg3.finalize(), hmac::<Sha3_256>(key, &payload));
+    assert_eq!(sg160.finalize(), hmac::<Ripemd160>(key, &payload));
 }
 
 #[cfg(all(feature = "std", feature = "amplify_io"))]
@@ -687,7 +767,22 @@ fn std_and_amplify_io_write_coexist() {
     let key = b"std-and-amplify-io-hmac-key";
     let mut mac = Hmac::<Sha256>::new(key);
     StdWrite::write_all(&mut mac, b"part1-").unwrap();
-    AmpWrite::write_all(&mut mac, b"part2").unwrap();
+    assert_eq!(AmpWrite::write(&mut mac, b"part2").unwrap(), 5);
     AmpWrite::flush(&mut mac).unwrap();
     assert_eq!(mac.finalize(), hmac::<Sha256>(key, b"part1-part2"));
+
+    let mut simple = SimpleHmac::<Sha3_256>::new(key);
+    StdWrite::write_all(&mut simple, b"part1-").unwrap();
+    assert_eq!(AmpWrite::write(&mut simple, b"par").unwrap(), 3);
+    AmpWrite::write_all(&mut simple, b"t2").unwrap();
+    AmpWrite::flush(&mut simple).unwrap();
+    assert_eq!(simple.finalize(), hmac::<Sha3_256>(key, b"part1-part2"));
+}
+
+#[test]
+#[should_panic(expected = "overflow")]
+fn hmac_from_midstate_rejects_byte_count_overflow() {
+    let state = Hmac::<Sha3_256>::new(b"k").midstate();
+    let aligned_near_max = u64::MAX - (u64::MAX % (Sha3_256::BLOCK_SIZE as u64));
+    let _ = Hmac::<Sha3_256>::from_midstate(state, aligned_near_max);
 }
